@@ -103,16 +103,23 @@ impl Panel {
         writeln!(self.port, "{}", cmd)?;
         self.port.flush()?;
 
-        // Read response
-        let mut response = String::new();
-        self.reader.read_line(&mut response)?;
-        let response = response.trim().to_string();
+        // Read response, skipping any debug lines
+        loop {
+            let mut response = String::new();
+            self.reader.read_line(&mut response)?;
+            let response = response.trim().to_string();
 
-        if response.starts_with("ERR") {
-            return Err(PanelError::Device(response));
+            // Skip debug output lines
+            if response.starts_with("DBG:") {
+                continue;
+            }
+
+            if response.starts_with("ERR") {
+                return Err(PanelError::Device(response));
+            }
+
+            return Ok(response);
         }
-
-        Ok(response)
     }
 
     /// Ping the panel to check connection
@@ -138,6 +145,16 @@ impl Panel {
         response
             .parse()
             .map_err(|_| PanelError::InvalidResponse(response))
+    }
+
+    /// Set the active LED count (runtime configuration, no reflash needed)
+    pub fn set_led_count(&mut self, count: usize) -> Result<()> {
+        let response = self.send_command(&format!("SETCOUNT {}", count))?;
+        if response.starts_with("OK:") {
+            Ok(())
+        } else {
+            Err(PanelError::Device(response))
+        }
     }
 
     /// Set a single LED color (does not update display until show() is called)
@@ -312,6 +329,193 @@ impl Layout {
             Layout::Hoibe => 10,
             Layout::Sangria => 5,
         }
+    }
+}
+
+/// Rotation of a panel (which numbered edge is up)
+/// Edge numbers go 0, 1, 2, 3 counter-clockwise
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rotation {
+    #[default]
+    R0 = 0, // Edge 0 up (default)
+    R1 = 1, // Edge 1 up (90° CCW)
+    R2 = 2, // Edge 2 up (180°)
+    R3 = 3, // Edge 3 up (270° CCW)
+}
+
+impl Rotation {
+    /// Transform local panel coordinates based on rotation
+    /// Input: (x, y) in rotated space, panel_size (assumes square)
+    /// Output: (x, y) in physical panel space
+    pub fn transform(&self, x: usize, y: usize, size: usize) -> (usize, usize) {
+        let max = size - 1;
+        match self {
+            Rotation::R0 => (x, y),
+            Rotation::R1 => (max - y, x),      // 90° CCW
+            Rotation::R2 => (max - x, max - y),
+            Rotation::R3 => (y, max - x),      // 270° CCW (90° CW)
+        }
+    }
+}
+
+/// Configuration for a single panel in a multi-panel setup
+#[derive(Clone, Copy, Debug)]
+pub struct PanelConfig {
+    /// X offset of this panel in the combined display
+    pub x_offset: usize,
+    /// Y offset of this panel in the combined display
+    pub y_offset: usize,
+    /// Rotation of this panel
+    pub rotation: Rotation,
+    /// LED index offset (calculated automatically based on chain order)
+    led_offset: usize,
+    /// Layout type for this panel
+    pub layout: Layout,
+}
+
+impl PanelConfig {
+    /// Create a new panel config. Panels are specified in chain order
+    /// (first panel in vec = first in LED chain = LED indices 0-99)
+    pub fn new(x_offset: usize, y_offset: usize, rotation: Rotation) -> Self {
+        Self {
+            x_offset,
+            y_offset,
+            rotation,
+            led_offset: 0, // Calculated by MultiPanelDisplay
+            layout: Layout::Hoibe,
+        }
+    }
+
+    /// Create with a specific layout
+    pub fn with_layout(x_offset: usize, y_offset: usize, rotation: Rotation, layout: Layout) -> Self {
+        Self {
+            x_offset,
+            y_offset,
+            rotation,
+            led_offset: 0,
+            layout,
+        }
+    }
+
+    /// Get the number of LEDs in this panel
+    pub fn led_count(&self) -> usize {
+        self.layout.width() * self.layout.height()
+    }
+
+    /// Get width of this panel (accounting for rotation)
+    pub fn width(&self) -> usize {
+        match self.rotation {
+            Rotation::R0 | Rotation::R2 => self.layout.width(),
+            Rotation::R1 | Rotation::R3 => self.layout.height(),
+        }
+    }
+
+    /// Get height of this panel (accounting for rotation)
+    pub fn height(&self) -> usize {
+        match self.rotation {
+            Rotation::R0 | Rotation::R2 => self.layout.height(),
+            Rotation::R1 | Rotation::R3 => self.layout.width(),
+        }
+    }
+}
+
+/// Multi-panel display configuration
+pub struct MultiPanelDisplay {
+    panels: Vec<PanelConfig>,
+    width: usize,
+    height: usize,
+}
+
+impl MultiPanelDisplay {
+    /// Create a new multi-panel display from panel configurations.
+    /// Panels must be in chain order (first panel = LED indices 0-99, etc.)
+    pub fn new(panels: Vec<PanelConfig>) -> Self {
+        // Calculate LED offsets based on chain order
+        let mut panels_with_offsets = panels;
+        let mut offset = 0;
+        for panel in &mut panels_with_offsets {
+            panel.led_offset = offset;
+            offset += panel.led_count();
+        }
+
+        let width = panels_with_offsets.iter()
+            .map(|p| p.x_offset + p.width())
+            .max()
+            .unwrap_or(0);
+        let height = panels_with_offsets.iter()
+            .map(|p| p.y_offset + p.height())
+            .max()
+            .unwrap_or(0);
+        Self { panels: panels_with_offsets, width, height }
+    }
+
+    /// Get combined display width
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Get combined display height
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Get total LED count across all panels
+    pub fn total_leds(&self) -> usize {
+        self.panels.iter()
+            .map(|p| p.led_offset + p.led_count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Convert global (x, y) to LED index
+    /// Returns None if coordinate is not on any panel
+    pub fn global_to_led(&self, x: usize, y: usize) -> Option<usize> {
+        for panel in &self.panels {
+            // Check if this coordinate is within this panel's bounds
+            if x >= panel.x_offset && x < panel.x_offset + panel.width()
+                && y >= panel.y_offset && y < panel.y_offset + panel.height()
+            {
+                // Convert to local panel coordinates
+                let local_x = x - panel.x_offset;
+                let local_y = y - panel.y_offset;
+
+                // Apply rotation to get physical panel coordinates
+                let size = panel.layout.width(); // Assumes square panels
+                let (phys_x, phys_y) = panel.rotation.transform(local_x, local_y, size);
+
+                // Get LED index within panel and add offset
+                if let Some(local_idx) = panel.layout.index(phys_x, phys_y) {
+                    return Some(panel.led_offset + local_idx);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Panel {
+    /// Configure the panel for a multi-panel display.
+    /// This sets the LED count in the firmware to match the total LEDs needed.
+    pub fn configure_for_display(&mut self, display: &MultiPanelDisplay) -> Result<()> {
+        self.set_led_count(display.total_leds())
+    }
+
+    /// Set a pixel in a multi-panel display
+    pub fn set_global(&mut self, display: &MultiPanelDisplay, x: usize, y: usize, color: Rgb) -> Result<()> {
+        if let Some(led_idx) = display.global_to_led(x, y) {
+            self.set(led_idx, color)
+        } else {
+            // Silently ignore out-of-bounds (allows drawing off-screen)
+            Ok(())
+        }
+    }
+
+    /// Fill a vertical column in a multi-panel display
+    pub fn fill_global_col(&mut self, display: &MultiPanelDisplay, col: usize, color: Rgb) -> Result<()> {
+        for y in 0..display.height() {
+            self.set_global(display, col, y, color)?;
+        }
+        Ok(())
     }
 }
 

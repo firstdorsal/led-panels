@@ -1,0 +1,236 @@
+(footprint "MAX485_Module_41mm"
+	(version 20241229)
+	(generator "pcbnew")
+	(generator_version "9.0")
+	(layer "F.Cu")
+	(descr "Through hole straight pin header, 1x08, 2.54mm pitch, single row")
+	(tags "Through hole pin header THT 1x08 2.54mm single row")
+	(property "Reference" "REF**"
+		(at 0 -2.38 0)
+		(layer "F.SilkS")
+		(hide yes)
+		(uuid "132e44ea-bf9d-4d36-893b-a7d6b875f7c1")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Value" "MAX485_Module_41mm"
+		(at -5 20.5 90)
+		(layer "F.Fab")
+		(uuid "c05cc954-b9ab-465d-bd1a-9f2827a91889")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "97454b11-323f-475a-8c0b-12f1f373e476")
+		(effects
+			(font
+				(size 1.27 1.27)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Description" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "3760a853-aeee-4e5b-95f5-d5c6ae432968")
+		(effects
+			(font
+				(size 1.27 1.27)
+				(thickness 0.15)
+			)
+		)
+	)
+	(attr through_hole)
+	(fp_text user "GND"
+		(at -1.5 1 270)
+		(unlocked yes)
+		(layer "F.SilkS")
+		(uuid "14dfcdd1-c77a-48d3-b2f8-17ed4d4f4fe4")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.1)
+			)
+			(justify left bottom)
+		)
+	)
+	(fp_text user "VCC"
+		(at -9 1 270)
+		(unlocked yes)
+		(layer "F.SilkS")
+		(uuid "1ef915f4-e63c-44ca-8f43-447f3c11b864")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.1)
+			)
+			(justify left bottom)
+		)
+	)
+	(fp_text user "B"
+		(at -6.5 1 270)
+		(unlocked yes)
+		(layer "F.SilkS")
+		(uuid "5509b0cc-77de-4f71-a8ea-757cd53384cf")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.1)
+			)
+			(justify left bottom)
+		)
+	)
+	(fp_text user "RO"
+		(at -7.88 40 90)
+		(unlocked yes)
+		(layer "F.SilkS")
+		(uuid "aa9f69b7-c02d-448b-80e3-476688f17031")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.1)
+			)
+			(justify left bottom)
+		)
+	)
+	(fp_text user "RE"
+		(at -5.38 40 90)
+		(unlocked yes)
+		(layer "F.SilkS")
+		(uuid "cfba58af-ce0e-4f83-b8d7-4b8c6afd04a4")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.1)
+			)
+			(justify left bottom)
+		)
+	)
+	(fp_text user "DI"
+		(at -0.38 40 90)
+		(unlocked yes)
+		(layer "F.SilkS")
+		(uuid "e629283c-9ae1-4020-8896-77d00955c5e3")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.1)
+			)
+			(justify left bottom)
+		)
+	)
+	(fp_text user "A"
+		(at -4 1 270)
+		(unlocked yes)
+		(layer "F.SilkS")
+		(uuid "f37c93aa-f64e-48d4-aa80-876b38830ba5")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.1)
+			)
+			(justify left bottom)
+		)
+	)
+	(fp_text user "DE"
+		(at -2.88 40 90)
+		(unlocked yes)
+		(layer "F.SilkS")
+		(uuid "f8022845-5335-4971-a87c-dfc747d6de3f")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.1)
+			)
+			(justify left bottom)
+		)
+	)
+	(pad "1" thru_hole circle
+		(at -8.5 0 90)
+		(size 1.7 1.7)
+		(drill 1)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+		(uuid "95e3595b-c457-42ef-92dc-256e209d1cef")
+	)
+	(pad "2" thru_hole circle
+		(at -5.96 0 90)
+		(size 1.7 1.7)
+		(drill 1)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+		(uuid "b8102d0d-2a08-4222-92df-56371f87fa49")
+	)
+	(pad "3" thru_hole circle
+		(at -3.42 0 90)
+		(size 1.7 1.7)
+		(drill 1)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+		(uuid "e595d3dc-6465-424c-98d7-2a6eed737772")
+	)
+	(pad "4" thru_hole rect
+		(at -0.88 0 90)
+		(size 1.7 1.7)
+		(drill 1)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+		(uuid "25a5afb7-222f-4e9d-8c4a-495e05efbc0b")
+	)
+	(pad "5" thru_hole circle
+		(at -8.5 41 90)
+		(size 1.7 1.7)
+		(drill 1)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+		(uuid "9fb457b3-c5a0-4b6a-ae93-db7e8597e212")
+	)
+	(pad "6" thru_hole circle
+		(at -5.96 41 90)
+		(size 1.7 1.7)
+		(drill 1)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+		(uuid "5041e1fb-c7d9-4508-83b3-068df3d71995")
+	)
+	(pad "7" thru_hole circle
+		(at -3.42 41 90)
+		(size 1.7 1.7)
+		(drill 1)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+		(uuid "b80b590b-3f48-4637-a55c-8e9fca65b2b8")
+	)
+	(pad "8" thru_hole circle
+		(at -0.88 41 90)
+		(size 1.7 1.7)
+		(drill 1)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+		(uuid "11095101-92e0-429b-acb6-ed82b104ebf7")
+	)
+	(embedded_fonts no)
+	(model "${KICAD9_3DMODEL_DIR}/Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x08_P2.54mm_Vertical.wrl"
+		(offset
+			(xyz 0 0 0)
+		)
+		(scale
+			(xyz 1 1 1)
+		)
+		(rotate
+			(xyz 0 0 0)
+		)
+	)
+)

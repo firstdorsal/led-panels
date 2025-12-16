@@ -1,29 +1,25 @@
 use panels_client::{Panel, Rgb};
+use std::time::Instant;
 
 fn main() -> panels_client::Result<()> {
     let mut panel = Panel::find()?;
 
     println!("Breathing white animation... Press Ctrl+C to exit.");
 
-    // Brightness levels: 0, 10, 20, ... 250, 255
-    let up: Vec<u8> = (0..=25).map(|i| (i * 10).min(255) as u8).collect();
-    let down: Vec<u8> = up.iter().copied().rev().skip(1).collect();
+    let start = Instant::now();
 
     loop {
-        // Fade up
-        for &b in &up {
-            println!("RGB({}, {}, {})", b, b, b);
-            panel.fill(Rgb::new(b, b, b))?;
-            panel.show()?;
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let elapsed = start.elapsed().as_secs_f32();
 
-        // Fade down (skip 255 since we just showed it)
-        for &b in &down {
-            println!("RGB({}, {}, {})", b, b, b);
-            panel.fill(Rgb::new(b, b, b))?;
-            panel.show()?;
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        // Sine wave for smooth breathing: 0 to 1 to 0, period = 4 seconds
+        let brightness = ((elapsed * std::f32::consts::PI / 2.0).sin() + 1.0) / 2.0;
+
+        let b = (255.0 * brightness) as u8;
+
+        panel.fill(Rgb::new(b, b, b))?;
+        panel.show()?;
+
+        // ~60 FPS
+        std::thread::sleep(std::time::Duration::from_millis(16));
     }
 }
