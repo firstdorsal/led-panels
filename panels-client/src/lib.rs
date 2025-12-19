@@ -14,11 +14,13 @@ pub enum PanelError {
     Timeout,
     #[error("Invalid response: {0}")]
     InvalidResponse(String),
+    #[error("CRC mismatch")]
+    CrcMismatch,
 }
 
 pub type Result<T> = std::result::Result<T, PanelError>;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rgb {
     pub r: u8,
     pub g: u8,
@@ -49,136 +51,455 @@ impl Rgb {
     pub fn blue() -> Self {
         Self::new(0, 0, 255)
     }
+
+    pub fn from_hsv(h: f32, s: f32, v: f32) -> Self {
+        let h = h % 360.0;
+        let c = v * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = v - c;
+
+        let (r, g, b) = if h < 60.0 {
+            (c, x, 0.0)
+        } else if h < 120.0 {
+            (x, c, 0.0)
+        } else if h < 180.0 {
+            (0.0, c, x)
+        } else if h < 240.0 {
+            (0.0, x, c)
+        } else if h < 300.0 {
+            (x, 0.0, c)
+        } else {
+            (c, 0.0, x)
+        };
+
+        Self::new(
+            ((r + m) * 255.0) as u8,
+            ((g + m) * 255.0) as u8,
+            ((b + m) * 255.0) as u8,
+        )
+    }
 }
 
-pub struct Panel {
+/// CRC-16-CCITT calculation for binary frame verification
+pub fn crc16_ccitt(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Sender Hub - connects to the RS-485 sender hub via USB serial
+pub struct SenderHub {
     port: Box<dyn SerialPort>,
     reader: BufReader<Box<dyn SerialPort>>,
-    layout: Layout,
 }
 
-impl Panel {
-    /// Connect to a panel on the given serial port
+impl SenderHub {
+    /// Connect to a sender hub on the given serial port
     pub fn connect(port_name: &str) -> Result<Self> {
         let port = serialport::new(port_name, 115200)
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_millis(500))
             .open()?;
 
         let reader_port = port.try_clone()?;
         let reader = BufReader::new(reader_port);
 
-        let mut panel = Self { port, reader, layout: Layout::default() };
+        let mut hub = Self { port, reader };
 
         // Small delay to let firmware settle
         std::thread::sleep(Duration::from_millis(100));
 
-        // Verify connection with ping
-        panel.ping()?;
+        // Drain any startup messages
+        hub.drain_input();
 
-        Ok(panel)
+        Ok(hub)
     }
 
-    /// Find and connect to the first available panel
+    /// Find and connect to the first available sender hub
     pub fn find() -> Result<Self> {
         let ports = serialport::available_ports()?;
 
         for port_info in ports {
-            // Try to connect to USB serial devices
             if let serialport::SerialPortType::UsbPort(usb) = &port_info.port_type {
                 // Check for Pico USB IDs
                 if usb.vid == 0x2E8A {
                     match Self::connect(&port_info.port_name) {
-                        Ok(panel) => return Ok(panel),
+                        Ok(hub) => return Ok(hub),
                         Err(e) => eprintln!("Failed to connect to {}: {}", port_info.port_name, e),
                     }
                 }
             }
         }
 
-        Err(PanelError::Device("No panel found".to_string()))
+        Err(PanelError::Device("No sender hub found".to_string()))
     }
 
-    fn send_command(&mut self, cmd: &str) -> Result<String> {
-        // Send command
+    /// Drain any pending input from the serial port
+    fn drain_input(&mut self) {
+        let mut buf = [0u8; 256];
+        loop {
+            match self.port.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Send a raw command (for debugging)
+    pub fn send_raw(&mut self, cmd: &str) -> Result<()> {
         writeln!(self.port, "{}", cmd)?;
         self.port.flush()?;
+        Ok(())
+    }
 
-        // Read response, skipping any debug lines
+    /// Send raw bytes (for binary data)
+    pub fn send_raw_bytes(&mut self, data: &[u8]) -> Result<()> {
+        self.port.write_all(data)?;
+        self.port.flush()?;
+        Ok(())
+    }
+
+    /// Send command to a specific panel and wait for response
+    /// panel_id 0 = broadcast (no response expected)
+    fn send_command(&mut self, panel_id: u8, cmd: &str) -> Result<Option<String>> {
+        let full_cmd = format!("{} {}", panel_id, cmd);
+        writeln!(self.port, "{}", full_cmd)?;
+        self.port.flush()?;
+
+        // Broadcast commands don't get responses
+        if panel_id == 0 {
+            return Ok(None);
+        }
+
+        // Read response
         loop {
             let mut response = String::new();
-            self.reader.read_line(&mut response)?;
-            let response = response.trim().to_string();
+            match self.reader.read_line(&mut response) {
+                Ok(0) => return Err(PanelError::Timeout),
+                Ok(_) => {
+                    let response = response.trim().to_string();
 
-            // Skip debug output lines
-            if response.starts_with("DBG:") {
-                continue;
+                    // Skip TX echo lines from sender hub
+                    if response.starts_with("TX:") {
+                        continue;
+                    }
+                    // Skip RX echo lines
+                    if response.starts_with("RX:") {
+                        continue;
+                    }
+
+                    // Parse response: "[panel_id] [status] [data...]"
+                    let parts: Vec<&str> = response.splitn(2, ' ').collect();
+                    if parts.len() < 2 {
+                        continue;
+                    }
+
+                    let resp_id: u8 = parts[0].parse().unwrap_or(0);
+                    if resp_id != panel_id {
+                        continue; // Response from different panel
+                    }
+
+                    let status_and_data = parts[1];
+                    if status_and_data.starts_with("err") {
+                        return Err(PanelError::Device(status_and_data.to_string()));
+                    }
+
+                    return Ok(Some(status_and_data.to_string()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return Err(PanelError::Timeout);
+                }
+                Err(e) => return Err(PanelError::Io(e)),
             }
-
-            if response.starts_with("ERR") {
-                return Err(PanelError::Device(response));
-            }
-
-            return Ok(response);
         }
     }
 
-    /// Ping the panel to check connection
+    /// Send command to all panels (broadcast, no response)
+    fn broadcast(&mut self, cmd: &str) -> Result<()> {
+        self.send_command(0, cmd)?;
+        Ok(())
+    }
+
+    /// Get a panel handle for sending commands to a specific panel
+    pub fn panel(&mut self, id: u8) -> PanelHandle<'_> {
+        PanelHandle { hub: self, id }
+    }
+
+    /// Ping a specific panel
+    pub fn ping(&mut self, panel_id: u8) -> Result<()> {
+        let response = self.send_command(panel_id, "ping")?;
+        match response {
+            Some(r) if r == "pong" => Ok(()),
+            Some(r) => Err(PanelError::InvalidResponse(r)),
+            None => Err(PanelError::Timeout),
+        }
+    }
+
+    /// Get panel info (width, height, orientation)
+    pub fn info(&mut self, panel_id: u8) -> Result<(u8, u8, u8)> {
+        let response = self.send_command(panel_id, "info?")?;
+        match response {
+            Some(r) => {
+                let parts: Vec<&str> = r.split_whitespace().collect();
+                if parts.len() >= 4 && parts[0] == "info" {
+                    let w: u8 = parts[1].parse().unwrap_or(10);
+                    let h: u8 = parts[2].parse().unwrap_or(10);
+                    let o: u8 = parts[3].parse().unwrap_or(0);
+                    Ok((w, h, o))
+                } else {
+                    Err(PanelError::InvalidResponse(r))
+                }
+            }
+            None => Err(PanelError::Timeout),
+        }
+    }
+
+    /// Set a single pixel on a panel (x, y coordinates)
+    pub fn pixel(&mut self, panel_id: u8, x: u8, y: u8, color: Rgb) -> Result<()> {
+        let cmd = format!("pixel {} {} {} {} {}", x, y, color.r, color.g, color.b);
+        self.send_command(panel_id, &cmd)?;
+        Ok(())
+    }
+
+    /// Fill entire panel with a color
+    pub fn fill(&mut self, panel_id: u8, color: Rgb) -> Result<()> {
+        let cmd = format!("fill {} {} {}", color.r, color.g, color.b);
+        self.send_command(panel_id, &cmd)?;
+        Ok(())
+    }
+
+    /// Clear panel (all black)
+    pub fn clear(&mut self, panel_id: u8) -> Result<()> {
+        self.send_command(panel_id, "clear")?;
+        Ok(())
+    }
+
+    /// Update display
+    pub fn show(&mut self, panel_id: u8) -> Result<()> {
+        self.send_command(panel_id, "show")?;
+        Ok(())
+    }
+
+    /// Set brightness (0-255)
+    pub fn brightness(&mut self, panel_id: u8, brightness: u8) -> Result<()> {
+        let cmd = format!("bright {}", brightness);
+        self.send_command(panel_id, &cmd)?;
+        Ok(())
+    }
+
+    /// Fill a row with a color
+    pub fn row(&mut self, panel_id: u8, y: u8, color: Rgb) -> Result<()> {
+        let cmd = format!("row {} {} {} {}", y, color.r, color.g, color.b);
+        self.send_command(panel_id, &cmd)?;
+        Ok(())
+    }
+
+    /// Fill a column with a color
+    pub fn col(&mut self, panel_id: u8, x: u8, color: Rgb) -> Result<()> {
+        let cmd = format!("col {} {} {} {}", x, color.r, color.g, color.b);
+        self.send_command(panel_id, &cmd)?;
+        Ok(())
+    }
+
+    /// Fill a rectangle with a color
+    pub fn rect(&mut self, panel_id: u8, x: u8, y: u8, w: u8, h: u8, color: Rgb) -> Result<()> {
+        let cmd = format!("rect {} {} {} {} {} {} {}", x, y, w, h, color.r, color.g, color.b);
+        self.send_command(panel_id, &cmd)?;
+        Ok(())
+    }
+
+    // === Broadcast commands (to all panels) ===
+
+    /// Fill all panels with a color (broadcast)
+    pub fn fill_all(&mut self, color: Rgb) -> Result<()> {
+        let cmd = format!("fill {} {} {}", color.r, color.g, color.b);
+        self.broadcast(&cmd)
+    }
+
+    /// Clear all panels (broadcast)
+    pub fn clear_all(&mut self) -> Result<()> {
+        self.broadcast("clear")
+    }
+
+    /// Show on all panels (broadcast)
+    pub fn show_all(&mut self) -> Result<()> {
+        self.broadcast("show")
+    }
+
+    /// Set brightness on all panels (broadcast)
+    pub fn brightness_all(&mut self, brightness: u8) -> Result<()> {
+        let cmd = format!("bright {}", brightness);
+        self.broadcast(&cmd)
+    }
+
+    /// Fill a row on all panels (broadcast)
+    pub fn row_all(&mut self, y: u8, color: Rgb) -> Result<()> {
+        let cmd = format!("row {} {} {} {}", y, color.r, color.g, color.b);
+        self.broadcast(&cmd)
+    }
+
+    /// Fill a column on all panels (broadcast)
+    pub fn col_all(&mut self, x: u8, color: Rgb) -> Result<()> {
+        let cmd = format!("col {} {} {} {}", x, color.r, color.g, color.b);
+        self.broadcast(&cmd)
+    }
+
+    /// Fill a rectangle on all panels (broadcast)
+    pub fn rect_all(&mut self, x: u8, y: u8, w: u8, h: u8, color: Rgb) -> Result<()> {
+        let cmd = format!("rect {} {} {} {} {} {} {}", x, y, w, h, color.r, color.g, color.b);
+        self.broadcast(&cmd)
+    }
+
+    /// Set a pixel on all panels (broadcast)
+    pub fn pixel_all(&mut self, x: u8, y: u8, color: Rgb) -> Result<()> {
+        let cmd = format!("pixel {} {} {} {} {}", x, y, color.r, color.g, color.b);
+        self.broadcast(&cmd)
+    }
+
+    // === Binary frame transfer ===
+
+    /// Send a full frame to a panel using binary transfer
+    /// pixels: 10x10 array of RGB values in row-major order (100 pixels)
+    /// auto_show: if true, panel will call show automatically after receiving
+    pub fn send_frame(&mut self, panel_id: u8, pixels: &[Rgb; 100], auto_show: bool) -> Result<()> {
+        let flags = if auto_show { 1 } else { 0 };
+
+        // Send frame command
+        let cmd = format!("{} frame {}\n", panel_id, flags);
+        self.port.write_all(cmd.as_bytes())?;
+        self.port.flush()?;
+
+        // Build pixel data (300 bytes: 100 pixels * 3 RGB bytes)
+        let mut pixel_data = [0u8; 300];
+        for (i, pixel) in pixels.iter().enumerate() {
+            pixel_data[i * 3] = pixel.r;
+            pixel_data[i * 3 + 1] = pixel.g;
+            pixel_data[i * 3 + 2] = pixel.b;
+        }
+
+        // Calculate CRC
+        let crc = crc16_ccitt(&pixel_data);
+
+        // Build binary packet: SYNC + LEN(2) + DATA(300) + CRC(2)
+        let mut packet = Vec::with_capacity(305);
+        packet.push(0xAA); // SYNC
+        packet.push(0x01); // LEN_H (300 = 0x012C)
+        packet.push(0x2C); // LEN_L
+        packet.extend_from_slice(&pixel_data);
+        packet.push((crc >> 8) as u8); // CRC_H
+        packet.push((crc & 0xFF) as u8); // CRC_L
+
+        // Send binary packet
+        self.port.write_all(&packet)?;
+        self.port.flush()?;
+
+        // Wait for response if not broadcast
+        if panel_id != 0 {
+            let response = loop {
+                let mut line = String::new();
+                match self.reader.read_line(&mut line) {
+                    Ok(0) => return Err(PanelError::Timeout),
+                    Ok(_) => {
+                        let line = line.trim();
+                        if line.starts_with("TX:") || line.starts_with("RX:") {
+                            continue;
+                        }
+                        break line.to_string();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        return Err(PanelError::Timeout);
+                    }
+                    Err(e) => return Err(PanelError::Io(e)),
+                }
+            };
+
+            let parts: Vec<&str> = response.splitn(2, ' ').collect();
+            if parts.len() >= 2 {
+                if parts[1].starts_with("err crc") {
+                    return Err(PanelError::CrcMismatch);
+                } else if parts[1].starts_with("err") {
+                    return Err(PanelError::Device(parts[1].to_string()));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Send frame from a 2D array (more convenient API)
+    pub fn send_frame_2d(&mut self, panel_id: u8, pixels: &[[Rgb; 10]; 10], auto_show: bool) -> Result<()> {
+        let mut flat = [Rgb::black(); 100];
+        for (y, row) in pixels.iter().enumerate() {
+            for (x, &pixel) in row.iter().enumerate() {
+                flat[y * 10 + x] = pixel;
+            }
+        }
+        self.send_frame(panel_id, &flat, auto_show)
+    }
+}
+
+/// Handle to send commands to a specific panel
+pub struct PanelHandle<'a> {
+    hub: &'a mut SenderHub,
+    id: u8,
+}
+
+impl<'a> PanelHandle<'a> {
     pub fn ping(&mut self) -> Result<()> {
-        // Retry a few times in case of leftover garbage in buffer
-        for _ in 0..3 {
-            let response = self.send_command("PING")?;
-            if response == "PONG" {
-                return Ok(());
-            }
-            // Empty response means garbage, try again
-            if response.is_empty() {
-                continue;
-            }
-            return Err(PanelError::InvalidResponse(response));
-        }
-        Err(PanelError::InvalidResponse("empty after retries".to_string()))
+        self.hub.ping(self.id)
     }
 
-    /// Get the number of LEDs on the panel
-    pub fn led_count(&mut self) -> Result<usize> {
-        let response = self.send_command("COUNT")?;
-        response
-            .parse()
-            .map_err(|_| PanelError::InvalidResponse(response))
+    pub fn info(&mut self) -> Result<(u8, u8, u8)> {
+        self.hub.info(self.id)
     }
 
-    /// Set the active LED count (runtime configuration, no reflash needed)
-    pub fn set_led_count(&mut self, count: usize) -> Result<()> {
-        let response = self.send_command(&format!("SETCOUNT {}", count))?;
-        if response.starts_with("OK:") {
-            Ok(())
-        } else {
-            Err(PanelError::Device(response))
-        }
+    pub fn pixel(&mut self, x: u8, y: u8, color: Rgb) -> Result<()> {
+        self.hub.pixel(self.id, x, y, color)
     }
 
-    /// Set a single LED color (does not update display until show() is called)
-    pub fn set(&mut self, index: usize, color: Rgb) -> Result<()> {
-        self.send_command(&format!("SET {} {} {} {}", index, color.r, color.g, color.b))?;
-        Ok(())
-    }
-
-    /// Fill all LEDs with a color (does not update display until show() is called)
     pub fn fill(&mut self, color: Rgb) -> Result<()> {
-        self.send_command(&format!("FILL {} {} {}", color.r, color.g, color.b))?;
-        Ok(())
+        self.hub.fill(self.id, color)
     }
 
-    /// Clear all LEDs (set to black, does not update display until show() is called)
     pub fn clear(&mut self) -> Result<()> {
-        self.send_command("CLEAR")?;
-        Ok(())
+        self.hub.clear(self.id)
     }
 
-    /// Update the LED display with the current buffer
     pub fn show(&mut self) -> Result<()> {
-        self.send_command("SHOW")?;
-        Ok(())
+        self.hub.show(self.id)
+    }
+
+    pub fn brightness(&mut self, b: u8) -> Result<()> {
+        self.hub.brightness(self.id, b)
+    }
+
+    pub fn row(&mut self, y: u8, color: Rgb) -> Result<()> {
+        self.hub.row(self.id, y, color)
+    }
+
+    pub fn col(&mut self, x: u8, color: Rgb) -> Result<()> {
+        self.hub.col(self.id, x, color)
+    }
+
+    pub fn rect(&mut self, x: u8, y: u8, w: u8, h: u8, color: Rgb) -> Result<()> {
+        self.hub.rect(self.id, x, y, w, h, color)
+    }
+
+    pub fn send_frame(&mut self, pixels: &[Rgb; 100], auto_show: bool) -> Result<()> {
+        self.hub.send_frame(self.id, pixels, auto_show)
+    }
+
+    pub fn send_frame_2d(&mut self, pixels: &[[Rgb; 10]; 10], auto_show: bool) -> Result<()> {
+        self.hub.send_frame_2d(self.id, pixels, auto_show)
     }
 
     /// Convenience: fill and immediately show
@@ -192,60 +513,9 @@ impl Panel {
         self.clear()?;
         self.show()
     }
-
-    /// Convenience: set and immediately show
-    pub fn set_show(&mut self, index: usize, color: Rgb) -> Result<()> {
-        self.set(index, color)?;
-        self.show()
-    }
-
-    /// Reboot the panel into USB bootloader mode for flashing
-    pub fn reboot_to_bootloader(&mut self) -> Result<()> {
-        // Send reboot command - device will disconnect
-        let _ = writeln!(self.port, "REBOOT");
-        let _ = self.port.flush();
-        Ok(())
-    }
-
-    /// Get the panel width in pixels
-    pub fn width(&self) -> usize {
-        self.layout.width()
-    }
-
-    /// Get the panel height in pixels
-    pub fn height(&self) -> usize {
-        self.layout.height()
-    }
-
-    /// Fill an entire row with a color (does not update display until show() is called)
-    /// Row 0 is at the top, row (height-1) is at the bottom
-    pub fn fill_row(&mut self, row: usize, color: Rgb) -> Result<()> {
-        if row >= self.layout.height() {
-            return Err(PanelError::Device(format!("Row {} out of bounds", row)));
-        }
-        for col in 0..self.layout.width() {
-            if let Some(index) = self.layout.index(col, row) {
-                self.set(index, color)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Fill an entire column with a color (does not update display until show() is called)
-    pub fn fill_col(&mut self, col: usize, color: Rgb) -> Result<()> {
-        if col >= self.layout.width() {
-            return Err(PanelError::Device(format!("Column {} out of bounds", col)));
-        }
-        for row in 0..self.layout.height() {
-            if let Some(index) = self.layout.index(col, row) {
-                self.set(index, color)?;
-            }
-        }
-        Ok(())
-    }
 }
 
-/// List available serial ports that might be panels
+/// List available serial ports that might be sender hubs
 pub fn list_ports() -> Result<Vec<String>> {
     let ports = serialport::available_ports()?;
     Ok(ports
@@ -260,13 +530,16 @@ pub fn list_ports() -> Result<Vec<String>> {
         .collect())
 }
 
+// === Legacy compatibility layer ===
+// These types maintain backward compatibility with old examples
+
 /// Panel layout types for mapping (x, y) coordinates to LED indices
+/// Note: With the new protocol, the receiver handles layout mapping internally.
+/// This is kept for reference and potential client-side operations.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Layout {
-    /// Hoibe panel layout (10x10)
     #[default]
     Hoibe,
-    /// Sangria panel layout (5x20)
     Sangria,
 }
 
@@ -284,7 +557,7 @@ pub const HOIBE_LAYOUT: [[usize; 10]; 10] = [
     [0, 49, 48, 47, 46, 45, 44, 43, 42, 41],
 ];
 
-/// Sangria layout: 5x20 grid, LED indices by (row, col)
+/// Sangria layout: 5x20 grid
 pub const SANGRIA_LAYOUT: [[usize; 20]; 5] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
     [49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 32, 31, 28, 27, 20],
@@ -294,8 +567,6 @@ pub const SANGRIA_LAYOUT: [[usize; 20]; 5] = [
 ];
 
 impl Layout {
-    /// Get the LED index for a given (x, y) coordinate
-    /// Returns None if coordinates are out of bounds
     pub fn index(&self, x: usize, y: usize) -> Option<usize> {
         match self {
             Layout::Hoibe => {
@@ -315,7 +586,6 @@ impl Layout {
         }
     }
 
-    /// Get panel width in pixels
     pub fn width(&self) -> usize {
         match self {
             Layout::Hoibe => 10,
@@ -323,7 +593,6 @@ impl Layout {
         }
     }
 
-    /// Get panel height in pixels
     pub fn height(&self) -> usize {
         match self {
             Layout::Hoibe => 10,
@@ -332,205 +601,5 @@ impl Layout {
     }
 }
 
-/// Rotation of a panel (which numbered edge is up)
-/// Edge numbers go 0, 1, 2, 3 counter-clockwise
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Rotation {
-    #[default]
-    R0 = 0, // Edge 0 up (default)
-    R1 = 1, // Edge 1 up (90° CCW)
-    R2 = 2, // Edge 2 up (180°)
-    R3 = 3, // Edge 3 up (270° CCW)
-}
-
-impl Rotation {
-    /// Transform local panel coordinates based on rotation
-    /// Input: (x, y) in rotated space, panel_size (assumes square)
-    /// Output: (x, y) in physical panel space
-    pub fn transform(&self, x: usize, y: usize, size: usize) -> (usize, usize) {
-        let max = size - 1;
-        match self {
-            Rotation::R0 => (x, y),
-            Rotation::R1 => (max - y, x),      // 90° CCW
-            Rotation::R2 => (max - x, max - y),
-            Rotation::R3 => (y, max - x),      // 270° CCW (90° CW)
-        }
-    }
-}
-
-/// Configuration for a single panel in a multi-panel setup
-#[derive(Clone, Copy, Debug)]
-pub struct PanelConfig {
-    /// X offset of this panel in the combined display
-    pub x_offset: usize,
-    /// Y offset of this panel in the combined display
-    pub y_offset: usize,
-    /// Rotation of this panel
-    pub rotation: Rotation,
-    /// LED index offset (calculated automatically based on chain order)
-    led_offset: usize,
-    /// Layout type for this panel
-    pub layout: Layout,
-}
-
-impl PanelConfig {
-    /// Create a new panel config. Panels are specified in chain order
-    /// (first panel in vec = first in LED chain = LED indices 0-99)
-    pub fn new(x_offset: usize, y_offset: usize, rotation: Rotation) -> Self {
-        Self {
-            x_offset,
-            y_offset,
-            rotation,
-            led_offset: 0, // Calculated by MultiPanelDisplay
-            layout: Layout::Hoibe,
-        }
-    }
-
-    /// Create with a specific layout
-    pub fn with_layout(x_offset: usize, y_offset: usize, rotation: Rotation, layout: Layout) -> Self {
-        Self {
-            x_offset,
-            y_offset,
-            rotation,
-            led_offset: 0,
-            layout,
-        }
-    }
-
-    /// Get the number of LEDs in this panel
-    pub fn led_count(&self) -> usize {
-        self.layout.width() * self.layout.height()
-    }
-
-    /// Get width of this panel (accounting for rotation)
-    pub fn width(&self) -> usize {
-        match self.rotation {
-            Rotation::R0 | Rotation::R2 => self.layout.width(),
-            Rotation::R1 | Rotation::R3 => self.layout.height(),
-        }
-    }
-
-    /// Get height of this panel (accounting for rotation)
-    pub fn height(&self) -> usize {
-        match self.rotation {
-            Rotation::R0 | Rotation::R2 => self.layout.height(),
-            Rotation::R1 | Rotation::R3 => self.layout.width(),
-        }
-    }
-}
-
-/// Multi-panel display configuration
-pub struct MultiPanelDisplay {
-    panels: Vec<PanelConfig>,
-    width: usize,
-    height: usize,
-}
-
-impl MultiPanelDisplay {
-    /// Create a new multi-panel display from panel configurations.
-    /// Panels must be in chain order (first panel = LED indices 0-99, etc.)
-    pub fn new(panels: Vec<PanelConfig>) -> Self {
-        // Calculate LED offsets based on chain order
-        let mut panels_with_offsets = panels;
-        let mut offset = 0;
-        for panel in &mut panels_with_offsets {
-            panel.led_offset = offset;
-            offset += panel.led_count();
-        }
-
-        let width = panels_with_offsets.iter()
-            .map(|p| p.x_offset + p.width())
-            .max()
-            .unwrap_or(0);
-        let height = panels_with_offsets.iter()
-            .map(|p| p.y_offset + p.height())
-            .max()
-            .unwrap_or(0);
-        Self { panels: panels_with_offsets, width, height }
-    }
-
-    /// Get combined display width
-    pub fn width(&self) -> usize {
-        self.width
-    }
-
-    /// Get combined display height
-    pub fn height(&self) -> usize {
-        self.height
-    }
-
-    /// Get total LED count across all panels
-    pub fn total_leds(&self) -> usize {
-        self.panels.iter()
-            .map(|p| p.led_offset + p.led_count())
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Convert global (x, y) to LED index
-    /// Returns None if coordinate is not on any panel
-    pub fn global_to_led(&self, x: usize, y: usize) -> Option<usize> {
-        for panel in &self.panels {
-            // Check if this coordinate is within this panel's bounds
-            if x >= panel.x_offset && x < panel.x_offset + panel.width()
-                && y >= panel.y_offset && y < panel.y_offset + panel.height()
-            {
-                // Convert to local panel coordinates
-                let local_x = x - panel.x_offset;
-                let local_y = y - panel.y_offset;
-
-                // Apply rotation to get physical panel coordinates
-                let size = panel.layout.width(); // Assumes square panels
-                let (phys_x, phys_y) = panel.rotation.transform(local_x, local_y, size);
-
-                // Get LED index within panel and add offset
-                if let Some(local_idx) = panel.layout.index(phys_x, phys_y) {
-                    return Some(panel.led_offset + local_idx);
-                }
-            }
-        }
-        None
-    }
-}
-
-impl Panel {
-    /// Configure the panel for a multi-panel display.
-    /// This sets the LED count in the firmware to match the total LEDs needed.
-    pub fn configure_for_display(&mut self, display: &MultiPanelDisplay) -> Result<()> {
-        self.set_led_count(display.total_leds())
-    }
-
-    /// Set a pixel in a multi-panel display
-    pub fn set_global(&mut self, display: &MultiPanelDisplay, x: usize, y: usize, color: Rgb) -> Result<()> {
-        if let Some(led_idx) = display.global_to_led(x, y) {
-            self.set(led_idx, color)
-        } else {
-            // Silently ignore out-of-bounds (allows drawing off-screen)
-            Ok(())
-        }
-    }
-
-    /// Fill a vertical column in a multi-panel display
-    pub fn fill_global_col(&mut self, display: &MultiPanelDisplay, col: usize, color: Rgb) -> Result<()> {
-        for y in 0..display.height() {
-            self.set_global(display, col, y, color)?;
-        }
-        Ok(())
-    }
-}
-
-impl Panel {
-    /// Set a pixel at (x, y) coordinates using the specified layout
-    pub fn set_xy(&mut self, layout: Layout, x: usize, y: usize, color: Rgb) -> Result<()> {
-        if let Some(index) = layout.index(x, y) {
-            self.set(index, color)
-        } else {
-            Err(PanelError::Device(format!("Coordinates ({}, {}) out of bounds", x, y)))
-        }
-    }
-
-    /// Set a pixel at (x, y) using Hoibe layout (convenience method)
-    pub fn set_pixel(&mut self, x: usize, y: usize, color: Rgb) -> Result<()> {
-        self.set_xy(Layout::Hoibe, x, y, color)
-    }
-}
+// Type alias for backward compatibility
+pub type Panel = SenderHub;

@@ -1,4 +1,4 @@
-use panels_client::{Panel, Rgb};
+use panels_client::{SenderHub, Rgb};
 use std::io::{self, Read};
 use std::time::Instant;
 
@@ -6,7 +6,7 @@ fn main() -> panels_client::Result<()> {
     // Set terminal to raw mode for keypress detection
     let _guard = RawModeGuard::new();
 
-    let mut panel = Panel::find()?;
+    let mut hub = SenderHub::find()?;
     println!("Breathing animation - press SPACE when you see flicker, Q to quit");
     println!("Each keypress logs: elapsed_time, frame#, brightness");
     println!();
@@ -21,8 +21,8 @@ fn main() -> panels_client::Result<()> {
         let brightness = ((elapsed * std::f32::consts::PI / 2.0).sin() + 1.0) / 2.0;
         let b = (255.0 * brightness) as u8;
 
-        panel.fill(Rgb::new(b, b, b))?;
-        panel.show()?;
+        hub.fill_all(Rgb::new(b, b, b))?;
+        hub.show_all()?;
         frame += 1;
 
         // Non-blocking key check

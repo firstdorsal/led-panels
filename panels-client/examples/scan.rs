@@ -1,21 +1,20 @@
-use panels_client::{Panel, Rgb};
+use panels_client::{SenderHub, Rgb};
 
 fn main() -> panels_client::Result<()> {
-    let mut panel = Panel::find()?;
-    let height = panel.height();
+    let mut hub = SenderHub::find()?;
 
     println!("White line scan animation... Press Ctrl+C to exit.");
 
     loop {
-        // Scan from bottom to top
-        for row in (0..height).rev() {
+        // Scan from bottom to top (rows 9 to 0)
+        for row in (0..10).rev() {
             // Clear all LEDs
-            panel.fill(Rgb::new(0, 0, 0))?;
+            hub.clear_all()?;
 
-            // Light up the entire row
-            panel.fill_row(row, Rgb::new(255, 255, 255))?;
+            // Light up the entire row (broadcast)
+            hub.row_all(row, Rgb::white())?;
 
-            panel.show()?;
+            hub.show_all()?;
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }

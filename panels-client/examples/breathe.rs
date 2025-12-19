@@ -1,8 +1,8 @@
-use panels_client::{Panel, Rgb};
+use panels_client::{SenderHub, Rgb};
 use std::time::Instant;
 
 fn main() -> panels_client::Result<()> {
-    let mut panel = Panel::find()?;
+    let mut hub = SenderHub::find()?;
 
     println!("Breathing white animation... Press Ctrl+C to exit.");
 
@@ -16,8 +16,9 @@ fn main() -> panels_client::Result<()> {
 
         let b = (255.0 * brightness) as u8;
 
-        panel.fill(Rgb::new(b, b, b))?;
-        panel.show()?;
+        // Broadcast to all panels
+        hub.fill_all(Rgb::new(b, b, b))?;
+        hub.show_all()?;
 
         // ~60 FPS
         std::thread::sleep(std::time::Duration::from_millis(16));
