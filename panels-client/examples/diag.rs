@@ -1,21 +1,47 @@
-use panels_client::{SenderHub, Rgb};
+use panels_client::{Hub, Rgb};
 use std::time::Duration;
-use std::thread::sleep;
 
 fn main() -> panels_client::Result<()> {
-    let mut hub = SenderHub::find()?;
+    let mut hub = Hub::find()?;
+    println!("Diagnostic test pattern");
 
-    println!("Diagnostic: sending FILL red + SHOW 5 times with 2s delay");
-    println!("Watch if the LED pattern changes between updates...");
-
-    for i in 1..=5 {
-        println!("Update {}...", i);
-        hub.clear_all()?;
+    loop {
+        // Red
+        println!("RED");
         hub.fill_all(Rgb::red())?;
         hub.show_all()?;
-        sleep(Duration::from_secs(2));
-    }
+        std::thread::sleep(Duration::from_secs(1));
 
-    println!("Done. Did the pattern change between updates?");
-    Ok(())
+        // Green
+        println!("GREEN");
+        hub.fill_all(Rgb::green())?;
+        hub.show_all()?;
+        std::thread::sleep(Duration::from_secs(1));
+
+        // Blue
+        println!("BLUE");
+        hub.fill_all(Rgb::blue())?;
+        hub.show_all()?;
+        std::thread::sleep(Duration::from_secs(1));
+
+        // White
+        println!("WHITE");
+        hub.fill_all(Rgb::white())?;
+        hub.show_all()?;
+        std::thread::sleep(Duration::from_secs(1));
+
+        // Gradient
+        println!("GRADIENT");
+        let mut pixels = [Rgb::black(); 100];
+        for y in 0..10 {
+            for x in 0..10 {
+                let r = (x * 25) as u8;
+                let g = (y * 25) as u8;
+                let b = ((x + y) * 12) as u8;
+                pixels[y * 10 + x] = Rgb::new(r, g, b);
+            }
+        }
+        hub.frame_all(&pixels, 0x01)?;
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }

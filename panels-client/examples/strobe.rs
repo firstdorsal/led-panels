@@ -1,36 +1,25 @@
-use panels_client::SenderHub;
+use panels_client::{Hub, Rgb};
 use std::time::Instant;
 
 fn main() -> panels_client::Result<()> {
-    println!("Looking for panel...");
-    let mut hub = SenderHub::find()?;
-    println!("Connected!");
-
-    println!("STROBE LIGHT - Press Ctrl+C to stop\n");
-    println!("WARNING: May cause seizures in photosensitive individuals!\n");
+    let mut hub = Hub::find()?;
+    println!("STROBE - Ctrl+C to stop");
 
     let start = Instant::now();
-    let mut frame_count = 0u64;
+    let mut frame = 0u64;
     let mut on = true;
 
     loop {
-        // Alternate between white and black using fill command
-        if on {
-            hub.send_raw("fill 255 255 255")?;
-        } else {
-            hub.send_raw("fill 0 0 0")?;
-        }
+        let color = if on { Rgb::white() } else { Rgb::black() };
+        hub.fill_all(color)?;
+        hub.show_all()?;
         on = !on;
 
-        frame_count += 1;
-
-        // Print FPS every second
-        let elapsed = start.elapsed().as_secs_f32();
-        if frame_count % 50 == 0 {
-            println!("FPS: {:.1}", frame_count as f32 / elapsed);
+        frame += 1;
+        if frame % 50 == 0 {
+            println!("FPS: {:.1}", frame as f32 / start.elapsed().as_secs_f32());
         }
 
-        // Delay between flashes (try faster!)
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
 }

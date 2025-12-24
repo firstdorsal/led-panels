@@ -1,21 +1,28 @@
-use panels_client::{SenderHub, Rgb};
-use std::time::Duration;
-use std::thread::sleep;
+use panels_client::{Hub, Rgb};
+use std::collections::VecDeque;
 
 fn main() -> panels_client::Result<()> {
-    let mut hub = SenderHub::find()?;
+    let mut hub = Hub::find()?;
+    println!("Walking snake - Ctrl+C to stop");
 
-    println!("Walking through pixels (x,y)...");
-    println!("Press Ctrl+C to stop.");
+    let mut trail: VecDeque<(u8, u8)> = VecDeque::new();
+    let trail_len = 8;
 
     loop {
-        for y in 0..10u8 {
-            for x in 0..10u8 {
+        for y in 0..10 {
+            for x in 0..10 {
+                trail.push_front((x, y));
+                if trail.len() > trail_len {
+                    trail.pop_back();
+                }
+
                 hub.clear_all()?;
-                hub.pixel_all(x, y, Rgb::red())?;
+                for (i, &(tx, ty)) in trail.iter().enumerate() {
+                    let brightness = 255 - (i as u8 * 30);
+                    hub.pixel_all(tx, ty, Rgb::new(brightness, brightness, brightness))?;
+                }
                 hub.show_all()?;
-                println!("Pixel ({}, {}) - should be red", x, y);
-                sleep(Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(30));
             }
         }
     }
