@@ -1,4 +1,6 @@
 #include <Arduino.h>
+#include <tusb.h>
+#include <pico/unique_id.h>
 
 // Sender Hub - Binary Protocol
 // RS-485: GP0=TX, GP1=RX, GP2=DE/RE
@@ -33,6 +35,10 @@ uint8_t rxBuffer[MAX_PACKET_SIZE];
 uint16_t rxLen = 0;
 unsigned long rxStartTime = 0;
 bool receiving = false;
+
+// USB command buffer
+char cmdBuffer[64];
+int cmdLen = 0;
 
 // CRC-8 (polynomial 0x07)
 uint8_t crc8(const uint8_t* data, size_t len) {
@@ -91,11 +97,26 @@ void setup() {
 
     pinMode(LED_PIN, OUTPUT);
 
-    delay(100);
 }
 
 void loop() {
     unsigned long now = millis();
+
+    // Identify when terminal connects
+    static bool lastConnected = false;
+    bool connected = tud_cdc_connected();
+    if (connected && !lastConnected) {
+        delay(100);
+        pico_unique_board_id_t id;
+        pico_get_unique_board_id(&id);
+        Serial.print("=== SENDER HUB BOARD=");
+        for (int i = 0; i < PICO_UNIQUE_BOARD_ID_SIZE_BYTES; i++) {
+            if (id.id[i] < 0x10) Serial.print("0");
+            Serial.print(id.id[i], HEX);
+        }
+        Serial.println(" ===");
+    }
+    lastConnected = connected;
 
     // Heartbeat LED
     static unsigned long lastBlink = 0;
@@ -114,12 +135,33 @@ void loop() {
     while (Serial.available()) {
         uint8_t c = Serial.read();
 
+        // Handle text commands (not starting with SYNC_BYTE)
+        if (!receiving && c != SYNC_BYTE) {
+            if (c == '\n' || c == '\r') {
+                if (cmdLen > 0) {
+                    cmdBuffer[cmdLen] = '\0';
+                    if (strcmp(cmdBuffer, "help") == 0) {
+                        Serial.println("Sender Hub - forwards binary packets to RS-485");
+                        Serial.println("Commands: help");
+                    } else {
+                        Serial.print("Unknown command: ");
+                        Serial.println(cmdBuffer);
+                    }
+                    cmdLen = 0;
+                }
+            } else if (cmdLen < 63) {
+                cmdBuffer[cmdLen++] = c;
+            }
+            continue;
+        }
+
         if (!receiving) {
             if (c == SYNC_BYTE) {
                 receiving = true;
                 rxLen = 0;
                 rxBuffer[rxLen++] = c;
                 rxStartTime = now;
+                cmdLen = 0;  // Clear any partial command
             }
         } else {
             if (rxLen < MAX_PACKET_SIZE) {

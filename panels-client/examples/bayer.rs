@@ -11,24 +11,42 @@ const BAYER: [[u8; 4]; 4] = [
 
 fn main() -> panels_client::Result<()> {
     let mut hub = Hub::find()?;
-    println!("Bayer dithering animation - Ctrl+C to stop");
+
+    // Discover panels
+    let panels = hub.discover(10)?;
+    if panels.is_empty() {
+        println!("No panels found!");
+        return Ok(());
+    }
+
+    println!("Found {} panel(s):", panels.len());
+    for p in &panels {
+        println!("  Panel {} - {}x{}", p.id, p.width, p.height);
+    }
+    println!("\nBayer dithering - Ctrl+C to stop");
 
     let start = Instant::now();
 
     loop {
         let elapsed = start.elapsed().as_secs_f32();
-        let threshold = ((elapsed * 0.5).sin() + 1.0) * 8.0; // 0-16 range
+        let threshold = ((elapsed * 0.5).sin() + 1.0) * 8.0;
 
-        let mut pixels = [Rgb::black(); 100];
-        for y in 0..10 {
-            for x in 0..10 {
-                let bayer_val = BAYER[y % 4][x % 4] as f32;
-                let on = bayer_val < threshold;
-                pixels[y * 10 + x] = if on { Rgb::white() } else { Rgb::black() };
+        for panel in &panels {
+            let w = panel.width as usize;
+            let h = panel.height as usize;
+            let mut pixels = vec![Rgb::black(); w * h];
+
+            for y in 0..h {
+                for x in 0..w {
+                    let bayer_val = BAYER[y % 4][x % 4] as f32;
+                    let on = bayer_val < threshold;
+                    pixels[y * w + x] = if on { Rgb::white() } else { Rgb::black() };
+                }
             }
+
+            hub.frame_slice(panel.id, &pixels, 0x01)?;
         }
 
-        hub.frame_all(&pixels, 0x01)?;
         std::thread::sleep(std::time::Duration::from_millis(33));
     }
 }

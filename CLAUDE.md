@@ -1,5 +1,21 @@
 # Panels Project
 
+## Board IDs (for flashing correct device)
+- **Sender Hub**: `50445059387E441C`
+- **Receiver ID=5 (20x5)**: `504450593062F01C`
+
+## RS-485 Panel System
+- Sender Hub forwards binary packets from USB to RS-485 bus
+- Panel Receivers listen on RS-485 and control LEDs
+- Binary protocol: `[SYNC 0xAA][LEN(2)][CMD][PANEL_ID][PARAMS...][CRC8]`
+- Baud rate: 115200
+
+### Hardware Fix Required
+- Some MAX485 modules have pull-up resistors on DE/RE pins to 5V
+- The Pico's 3.3V GPIO can't overcome this pull-up
+- **Fix:** Add 1kΩ resistor from GPIO2 to GND on sender hub
+- This allows the Pico to pull DE/RE LOW for receive mode
+
 ## Hardware Setup
 - Raspberry Pi Pico (RP2040)
 - 100 WS2811 LEDs (10x10 grid - Hoibe layout)

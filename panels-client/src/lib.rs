@@ -3,7 +3,7 @@
 //! Protocol: [SYNC 0xAA][LEN][CMD][PANEL_ID][PARAMS...][CRC8]
 
 use serialport::SerialPort;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::time::Duration;
 
 // Protocol constants
@@ -40,6 +40,38 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Panel type
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelType {
+    Square10x10 = 0,
+    Wide20x5 = 1,
+}
+
+impl From<u8> for PanelType {
+    fn from(v: u8) -> Self {
+        match v {
+            1 => PanelType::Wide20x5,
+            _ => PanelType::Square10x10,
+        }
+    }
+}
+
+/// Panel information
+#[derive(Clone, Debug)]
+pub struct PanelInfo {
+    pub id: u8,
+    pub width: u8,
+    pub height: u8,
+    pub orientation: u8,
+    pub panel_type: PanelType,
+}
+
+impl PanelInfo {
+    pub fn pixel_count(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+}
 
 /// RGB color
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +165,132 @@ impl Hub {
         while self.port.read(&mut buf).unwrap_or(0) > 0 {}
     }
 
+    /// Read a response packet, returns (cmd, panel_id, params)
+    fn read_response(&mut self, timeout_ms: u64) -> Result<Option<(u8, u8, Vec<u8>)>> {
+        let old_timeout = self.port.timeout();
+        self.port.set_timeout(Duration::from_millis(timeout_ms))?;
+
+        let mut buf = [0u8; 320];
+        let mut pos = 0;
+
+        // Look for sync byte
+        loop {
+            match self.port.read(&mut buf[pos..pos + 1]) {
+                Ok(1) => {
+                    if buf[pos] == SYNC_BYTE {
+                        pos = 1;
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    self.port.set_timeout(old_timeout)?;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    self.port.set_timeout(old_timeout)?;
+                    return Err(e.into());
+                }
+            }
+        }
+
+        // Read length bytes
+        while pos < 3 {
+            match self.port.read(&mut buf[pos..3]) {
+                Ok(n) => pos += n,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    self.port.set_timeout(old_timeout)?;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    self.port.set_timeout(old_timeout)?;
+                    return Err(e.into());
+                }
+            }
+        }
+
+        let len = ((buf[1] as u16) << 8 | buf[2] as u16) as usize;
+        if len < 6 || len > buf.len() {
+            self.port.set_timeout(old_timeout)?;
+            return Ok(None);
+        }
+
+        // Read rest of packet
+        while pos < len {
+            match self.port.read(&mut buf[pos..len]) {
+                Ok(n) => pos += n,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    self.port.set_timeout(old_timeout)?;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    self.port.set_timeout(old_timeout)?;
+                    return Err(e.into());
+                }
+            }
+        }
+
+        self.port.set_timeout(old_timeout)?;
+
+        // Verify CRC
+        let calc_crc = crc8(&buf[1..len - 1]);
+        let recv_crc = buf[len - 1];
+        if calc_crc != recv_crc {
+            return Err(Error::CrcMismatch);
+        }
+
+        let cmd = buf[3];
+        let panel_id = buf[4];
+        let params = buf[5..len - 1].to_vec();
+
+        Ok(Some((cmd, panel_id, params)))
+    }
+
+    /// Discover all connected panels
+    pub fn discover(&mut self, max_id: u8) -> Result<Vec<PanelInfo>> {
+        let mut panels = Vec::new();
+        self.drain();
+
+        for id in 1..=max_id {
+            self.send(CMD_INFO, id, &[])?;
+            std::thread::sleep(Duration::from_millis(10));
+
+            if let Some((cmd, panel_id, params)) = self.read_response(50)? {
+                if cmd == CMD_INFO && panel_id == id && params.len() >= 3 {
+                    panels.push(PanelInfo {
+                        id: panel_id,
+                        width: params[0],
+                        height: params[1],
+                        orientation: params[2],
+                        panel_type: params.get(3).copied().unwrap_or(0).into(),
+                    });
+                }
+            }
+        }
+
+        Ok(panels)
+    }
+
+    /// Get info for a specific panel
+    pub fn get_info(&mut self, id: u8) -> Result<Option<PanelInfo>> {
+        self.drain();
+        self.send(CMD_INFO, id, &[])?;
+
+        if let Some((cmd, panel_id, params)) = self.read_response(100)? {
+            if cmd == CMD_INFO && panel_id == id && params.len() >= 3 {
+                return Ok(Some(PanelInfo {
+                    id: panel_id,
+                    width: params[0],
+                    height: params[1],
+                    orientation: params[2],
+                    panel_type: params.get(3).copied().unwrap_or(0).into(),
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
     /// Build and send a packet
     fn send(&mut self, cmd: u8, panel_id: u8, params: &[u8]) -> Result<()> {
         let len = 6 + params.len() as u16; // SYNC + LEN(2) + CMD + ID + params + CRC
@@ -191,7 +349,13 @@ impl Hub {
     /// Send full frame (100 pixels)
     /// flags: 0x01 = auto-show
     pub fn frame(&mut self, id: u8, pixels: &[Rgb; 100], flags: u8) -> Result<()> {
-        let mut params = Vec::with_capacity(301);
+        self.frame_slice(id, pixels, flags)
+    }
+
+    /// Send frame with variable pixel count (for different panel sizes)
+    /// flags: 0x01 = auto-show
+    pub fn frame_slice(&mut self, id: u8, pixels: &[Rgb], flags: u8) -> Result<()> {
+        let mut params = Vec::with_capacity(1 + pixels.len() * 3);
         params.push(flags);
         for p in pixels {
             params.push(p.r);
